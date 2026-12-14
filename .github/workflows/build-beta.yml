@@ -23,6 +23,8 @@ jobs:
           git fetch --depth=1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
           git checkout --detach FETCH_HEAD
           git submodule update --init --recursive --depth 1
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
       - name: Install Android dependencies
         run: |
           sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
