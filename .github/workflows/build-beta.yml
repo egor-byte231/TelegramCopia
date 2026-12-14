@@ -36,7 +36,270 @@ jobs:
           test "$(git rev-parse HEAD)" = "4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7"
           git diff --exit-code
           git submodule status --recursive
-          test -z "$(git submodule status --recursive | grep -E '^[-+U]' || true)"
+          git submodule status --recursive > "$RUNNER_TEMP/telegram-submodules.txt"
+          # Upstream intentionally skips these JavaScript conformance test suites.
+          unexpected="$(grep -E '^[-+U]' "$RUNNER_TEMP/telegram-submodules.txt" | grep -Ev '^-[0-9a-f]+ (TMessagesProj/jni/twidget/nova-safe/tests/test262|TMessagesProj/jni/twidget/widget-sandbox/packages/ios/Sources/CQuickJS/quickjs/test262)
+      - name: Save clean upstream before credential injection
+        if: steps.upstream-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: upstream
+          key: ${{ steps.upstream-cache.outputs.cache-primary-key }}
+      - name: Restore Gradle dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: ${{ runner.os }}-gradle-deps-v1-4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-deps-v1-4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7-
+      - name: Configure private Telegram API credentials
+        working-directory: upstream
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+          api_id = os.environ.get('TELEGRAM_API_ID', '')
+          api_hash = os.environ.get('TELEGRAM_API_HASH', '')
+          if not re.fullmatch(r'[1-9][0-9]{0,9}', api_id) or int(api_id) > 2147483647 or not re.fullmatch(r'[a-fA-F0-9]{32}', api_hash):
+              raise SystemExit('Missing or invalid TELEGRAM_API_ID / TELEGRAM_API_HASH secrets')
+          p = pathlib.Path('TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java')
+          s = p.read_text()
+          s, a = re.subn(r'(\b(?:int)\s+APP_ID\s*=)[^;]+;', lambda m: m[1] + ' ' + api_id + ';', s)
+          s, b = re.subn(r'(\bString\s+APP_HASH\s*=)[^;]+;', lambda m: m[1] + ' "' + api_hash + '";', s)
+          if a != 1 or b != 1:
+              raise SystemExit('Unexpected BuildVars API declarations; refusing default credentials')
+          p.write_text(s)
+          print('Custom Telegram API credentials configured')
+          PY
+      - name: Apply gesture-only hidden dialogs patch
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("TMessagesProj/src/main/java/org/telegram/ui")
+          p = root / "ActionBar/ActionBar.java"
+          s = p.read_text()
+          anchor = "    public void setTitle(CharSequence value) {"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, """    public void setCopiaTitleTapListener(Runnable callback) {
+                  if (titleTextView[0] == null) return;
+                  titleTextView[0].setOnClickListener(v -> callback.run());
+              }
+          
+          """ + anchor, 1)
+          p.write_text(s)
+          p = root / "DialogsActivity.java"
+          s = p.read_text()
+          anchor = "                actionBar.setTitle(ssb, statusDrawable);"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, anchor + """
+                          if (!onlySelect && folderId == 0 && communityId == 0 && searchString == null) {
+                              actionBar.setCopiaTitleTapListener(this::copiaTitleTap);
+                          }""", 1)
+          anchor = "    public ArrayList<TLRPC.Dialog> getDialogsArray(int currentAccount, int dialogsType, int folderId, boolean frozen) {"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, """    public ArrayList<TLRPC.Dialog> getDialogsArray(int currentAccount, int dialogsType, int folderId, boolean frozen) {
+                  ArrayList<TLRPC.Dialog> original = copiaOriginalDialogsArray(currentAccount, dialogsType, folderId, frozen);
+                  java.util.Set<String> hidden = copiaHiddenIds(currentAccount);
+                  if (original == null || hidden.isEmpty()) return original;
+                  ArrayList<TLRPC.Dialog> filtered = new ArrayList<>(original);
+                  filtered.removeIf(d -> d != null && hidden.contains(Long.toString(d.id)));
+                  return filtered;
+              }
+          
+              private ArrayList<TLRPC.Dialog> copiaOriginalDialogsArray(int currentAccount, int dialogsType, int folderId, boolean frozen) {""", 1)
+          anchor = "    private ArrayList<TLRPC.Dialog> copiaOriginalDialogsArray("
+          pos = s.index(anchor)
+          # Insert before the existing @NonNull wrapper rather than between annotation and declaration.
+          pos = s.index("    @NonNull\n    public ArrayList<TLRPC.Dialog> getDialogsArray")
+          s = s[:pos] + """    private int copiaTaps;
+              private long copiaFirstTap, copiaLastTap;
+          
+              private android.content.SharedPreferences copiaPrefs(int account) {
+                  return org.telegram.messenger.ApplicationLoader.applicationContext.getSharedPreferences(
+                          "copia_private_dialogs_" + account, android.content.Context.MODE_PRIVATE);
+              }
+          
+              private java.util.Set<String> copiaHiddenIds(int account) {
+                  return new java.util.HashSet<>(copiaPrefs(account).getStringSet("ids", java.util.Collections.emptySet()));
+              }
+          
+              private void copiaTitleTap() {
+                  long now = android.os.SystemClock.elapsedRealtime();
+                  if (now - copiaLastTap > 600 || now - copiaFirstTap > 5000) {
+                      copiaTaps = 0;
+                      copiaFirstTap = now;
+                  }
+                  copiaLastTap = now;
+                  if (++copiaTaps == 10) {
+                      copiaTaps = 0;
+                      copiaFirstTap = 0;
+                      copiaShowHidden();
+                  }
+              }
+          
+              private ArrayList<TLRPC.Dialog> copiaCandidates() {
+                  ArrayList<TLRPC.Dialog> result = new ArrayList<>();
+                  java.util.HashSet<Long> seen = new java.util.HashSet<>();
+                  MessagesController controller = AccountInstance.getInstance(currentAccount).getMessagesController();
+                  for (int folder = 0; folder <= 1; folder++) {
+                      for (TLRPC.Dialog d : controller.getDialogs(folder)) {
+                          if (d == null || d instanceof TLRPC.TL_dialogFolder || d.id == 0) continue;
+                          if (d.id > 0 && controller.getUser(d.id) == null) continue;
+                          if (d.id < 0 && controller.getChat(-d.id) == null) continue;
+                          if (seen.add(d.id)) result.add(d);
+                      }
+                  }
+                  return result;
+              }
+          
+              private String copiaLabel(TLRPC.Dialog d) {
+                  MessagesController controller = AccountInstance.getInstance(currentAccount).getMessagesController();
+                  if (d.id > 0) {
+                      TLRPC.User u = controller.getUser(d.id);
+                      if (u != null) {
+                          String name = ((u.first_name == null ? "" : u.first_name) + " " + (u.last_name == null ? "" : u.last_name)).trim();
+                          if (!name.isEmpty()) return name;
+                      }
+                  } else {
+                      TLRPC.Chat chat = controller.getChat(-d.id);
+                      if (chat != null && chat.title != null) return chat.title;
+                  }
+                  return Long.toString(d.id);
+              }
+          
+              private void copiaShowHidden() {
+                  if (getParentActivity() == null) return;
+                  java.util.Set<String> hidden = copiaHiddenIds(currentAccount);
+                  ArrayList<TLRPC.Dialog> dialogs = copiaCandidates();
+                  dialogs.removeIf(d -> !hidden.contains(Long.toString(d.id)));
+                  String[] labels = new String[dialogs.size()];
+                  for (int i = 0; i < labels.length; i++) labels[i] = copiaLabel(dialogs.get(i));
+                  android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(getParentActivity())
+                          .setTitle("Приховані чати")
+                          .setNegativeButton("Закрити", null)
+                          .setNeutralButton("Керування", (dialog, which) -> copiaManageHidden());
+                  if (labels.length == 0) {
+                      b.setMessage("Немає прихованих чатів");
+                  } else {
+                      b.setItems(labels, (dialog, which) -> {
+                          long id = dialogs.get(which).id;
+                          android.os.Bundle args = new android.os.Bundle();
+                          if (id > 0) args.putLong("user_id", id);
+                          else args.putLong("chat_id", -id);
+                          presentFragment(new ChatActivity(args));
+                      });
+                  }
+                  b.show();
+              }
+          
+              private void copiaManageHidden() {
+                  if (getParentActivity() == null) return;
+                  final int account = currentAccount;
+                  ArrayList<TLRPC.Dialog> dialogs = copiaCandidates();
+                  java.util.Set<String> hidden = copiaHiddenIds(account);
+                  String[] labels = new String[dialogs.size()];
+                  boolean[] checked = new boolean[labels.length];
+                  for (int i = 0; i < labels.length; i++) {
+                      labels[i] = copiaLabel(dialogs.get(i));
+                      checked[i] = hidden.contains(Long.toString(dialogs.get(i).id));
+                  }
+                  new android.app.AlertDialog.Builder(getParentActivity())
+                          .setTitle("Виберіть чати для приховування")
+                          .setMultiChoiceItems(labels, checked, (dialog, which, enabled) -> checked[which] = enabled)
+                          .setNegativeButton("Скасувати", null)
+                          .setPositiveButton("Зберегти", (dialog, which) -> {
+                              for (int i = 0; i < checked.length; i++) {
+                                  String id = Long.toString(dialogs.get(i).id);
+                                  if (checked[i]) hidden.add(id); else hidden.remove(id);
+                              }
+                              copiaPrefs(account).edit().putStringSet("ids", hidden).apply();
+                              if (viewPages != null) {
+                                  for (int i = 0; i < viewPages.length; i++) {
+                                      if (viewPages[i] != null && viewPages[i].dialogsAdapter != null)
+                                          viewPages[i].dialogsAdapter.notifyDataSetChanged();
+                                  }
+                              }
+                              copiaShowHidden();
+                          }).show();
+              }
+          
+          """ + s[pos:]
+          p.write_text(s)
+          print("Copia hidden dialog patch applied")
+          PY
+      - name: Restore Android SDK components
+        id: sdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/27.2.12479018
+            /usr/local/lib/android/sdk/cmake/3.22.1
+          key: ${{ runner.os }}-sdk-v1-36-36.0.0-27.2.12479018-3.22.1
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;27.2.12479018 cmake;3.22.1'
+      - name: Save installed Android SDK components
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-36
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/ndk/27.2.12479018
+            /usr/local/lib/android/sdk/cmake/3.22.1
+          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
+      - name: Restore native compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-v1-ndk27.2.12479018-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-v1-ndk27.2.12479018-
+      - name: Configure native compiler cache
+        working-directory: upstream
+        run: |
+          if ! command -v ccache >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y ccache
+          fi
+          ccache --set-config=max_size=3G
+          ccache --set-config=compiler_check=content
+          ccache --zero-stats
+          echo "CMAKE_C_COMPILER_LAUNCHER=$(command -v ccache)" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=$(command -v ccache)" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$PWD" >> "$GITHUB_ENV"
+      - name: Inspect build configuration
+        working-directory: upstream
+        run: |
+          cat TMessagesProj_AppHockeyApp/build.gradle
+          cat gradle.properties | grep -E '^(APP_VERSION|APP_PACKAGE|org.gradle.jvmargs)' || true
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppHockeyApp:tasks --all --no-daemon
+      - name: Compile public Beta variant
+        working-directory: upstream
+        run: ./gradlew :TMessagesProj_AppHockeyApp:assembleAfatHA_public --no-daemon --stacktrace
+      - name: Report native compiler cache statistics
+        if: always()
+        run: |
+          if command -v ccache >/dev/null; then ccache --show-stats; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TelegramCopia-hidden-chats
+          path: upstream/TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+ || true)"
+          if [ -n "$unexpected" ]; then
+            printf '%s\n' "$unexpected"
+            exit 1
+          fi
       - name: Save clean upstream before credential injection
         if: steps.upstream-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
