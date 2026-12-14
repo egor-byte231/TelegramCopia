@@ -1,0 +1,43 @@
+name: Build TelegramCopia Beta baseline
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-beta.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Fetch pinned upstream
+        run: |
+          git init upstream
+          cd upstream
+          git remote add origin https://github.com/DrKLO/Telegram.git
+          git fetch --depth=1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+          git checkout --detach FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+      - name: Install Android dependencies
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018"
+      - name: Inspect build configuration
+        working-directory: upstream
+        run: |
+          cat TMessagesProj_AppHockeyApp/build.gradle
+          cat gradle.properties | grep -E '^(APP_VERSION|APP_PACKAGE|org.gradle.jvmargs)' || true
+          chmod +x gradlew
+          ./gradlew :TMessagesProj_AppHockeyApp:tasks --all --no-daemon
+      - name: Compile public Beta variant
+        working-directory: upstream
+        run: ./gradlew :TMessagesProj_AppHockeyApp:assembleAfatHA_public --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TelegramCopia-baseline
+          path: upstream/TMessagesProj_AppHockeyApp/build/outputs/apk/**/*.apk
+          if-no-files-found: error
