@@ -10,9 +10,29 @@ jobs:
     steps:
       - name: Fetch official Telegram source
         run: |
-          git clone --depth=1 https://github.com/DrKLO/Telegram.git upstream
+          git init upstream
           cd upstream
+          git remote add origin https://github.com/DrKLO/Telegram.git
+          git fetch --depth=1 origin 4a0740dc2a41e53bbb563eee9dafdcf3999bb8d7
+          git checkout --detach FETCH_HEAD
           git rev-parse HEAD
           cat settings.gradle
           cat gradle/wrapper/gradle-wrapper.properties
           grep -nE 'beta|HA_public|HA_private|applicationId|ndkVersion|compileSdk' TMessagesProj*/build.gradle || true
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root=Path('TMessagesProj/src/main/java/org/telegram')
+          for file,pattern in [
+              ('ui/DialogsActivity.java',r'createView\(|getDialogsArray\(|setTitle\(|setOnItemClickListener\(|onDialogClick\(|onResume\(|onPause\(|onFragmentDestroy\(|getMessagesController\(\)\.getDialogs'),
+              ('ui/Adapters/DialogsAdapter.java',r'getDialogsArray\(|getItemCount\(|getItem\(|DialogsAdapter\('),
+              ('ui/ActionBar/ActionBar.java',r'setTitle\(|titleTextView|onInterceptTouchEvent\(')]:
+              p=root/file
+              lines=p.read_text().splitlines()
+              selected=set()
+              for i,l in enumerate(lines):
+                  if re.search(pattern,l):
+                      selected.update(range(max(0,i-5),min(len(lines),i+12)))
+              print('=== '+file+' ===')
+              for i in sorted(selected): print(f'{i+1}: {lines[i]}')
+          PY
