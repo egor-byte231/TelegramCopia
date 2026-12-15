@@ -329,9 +329,52 @@ jobs:
               }
           
           """ + s[pos:]
-          s = s.replace("    public void onPause() {", "    public void onPause() {\\n        copiaCloseWindows();", 1)
-          s = s.replace('new android.app.AlertDialog.Builder(getParentActivity())\\n                          .setTitle("Виберіть', 'copiaManagement = new android.app.AlertDialog.Builder(getParentActivity())\\n                          .setTitle("Виберіть', 1)
-          s = s.replace('copiaPrefs(account).edit().putStringSet("ids", hidden).apply();', 'copiaPrefs(account).edit().putStringSet("ids", hidden).apply();\\n                              for (TLRPC.Dialog d : dialogs) {\\n                                  if (hidden.contains(Long.toString(d.id)) && d.folder_id != 1) getMessagesController().addDialogToFolder(d.id, 1, -1, 0);\\n                              }', 1)
+          s = s.replace("    public void onPause() {", "    public void onPause() {\n        copiaCloseWindows();", 1)
+          s = s.replace('new android.app.AlertDialog.Builder(getParentActivity())\n                          .setTitle("Виберіть', 'copiaManagement = new android.app.AlertDialog.Builder(getParentActivity())\n                          .setTitle("Виберіть', 1)
+          s = s.replace('copiaPrefs(account).edit().putStringSet("ids", hidden).apply();', 'copiaPrefs(account).edit().putStringSet("ids", hidden).apply();\n                              for (TLRPC.Dialog d : dialogs) {\n                                  if (hidden.contains(Long.toString(d.id)) && d.folder_id != 1) getMessagesController().addDialogToFolder(d.id, 1, -1, 0);\n                              }', 1)
+          p.write_text(s)
+          p = root / "Adapters/DialogsSearchAdapter.java"
+          s = p.read_text()
+          anchor = "    private ArrayList<Object> searchResult = new ArrayList<>();"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, """    private boolean copiaHiddenSearch(Object item) {
+                  long id;
+                  if (item instanceof org.telegram.tgnet.TLRPC.User) id = ((org.telegram.tgnet.TLRPC.User) item).id;
+                  else if (item instanceof org.telegram.tgnet.TLRPC.Chat) id = -((org.telegram.tgnet.TLRPC.Chat) item).id;
+                  else if (item instanceof org.telegram.messenger.MessageObject) id = ((org.telegram.messenger.MessageObject) item).getDialogId();
+                  else if (item instanceof RecentSearchObject) id = ((RecentSearchObject) item).did;
+                  else return false;
+                  return org.telegram.messenger.ApplicationLoader.applicationContext.getSharedPreferences(
+                          "copia_private_dialogs_" + currentAccount, android.content.Context.MODE_PRIVATE)
+                          .getStringSet("ids", java.util.Collections.emptySet()).contains(Long.toString(id));
+              }
+
+              private void copiaFilterSearch() {
+                  for (int i = searchResult.size() - 1; i >= 0; i--) {
+                      if (copiaHiddenSearch(searchResult.get(i))) {
+                          searchResult.remove(i);
+                          if (i < searchResultNames.size()) searchResultNames.remove(i);
+                      }
+                  }
+                  searchResultMessages.removeIf(this::copiaHiddenSearch);
+                  recentSearchObjects.removeIf(this::copiaHiddenSearch);
+                  filteredRecentSearchObjects.removeIf(this::copiaHiddenSearch);
+                  searchAdapterHelper.getGlobalSearch().removeIf(this::copiaHiddenSearch);
+                  searchAdapterHelper.getLocalServerSearch().removeIf(this::copiaHiddenSearch);
+                  searchAdapterHelper.getPhoneSearch().removeIf(this::copiaHiddenSearch);
+              }
+
+          """ + anchor, 1)
+          anchor = "    public Object getItem(int i) {"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, anchor + "\n        copiaFilterSearch();", 1)
+          anchor = "    public int getItemViewType(int i) {"
+          assert s.count(anchor) == 1
+          s = s.replace(anchor, anchor + "\n        copiaFilterSearch();", 1)
+          # Only outer adapter, not nested hints adapter.
+          import re
+          s, n = re.subn(r"(?m)^    public int getItemCount\(\) \{", "    public int getItemCount() {\n        copiaFilterSearch();", s)
+          assert n == 1
           p.write_text(s)
           print("Copia hidden dialog patch applied")
           PY
@@ -350,6 +393,9 @@ jobs:
                   count += n
           print("Application name resource entries updated:", count)
           PY
+      - name: Ensure SDK cache directories are writable
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" /usr/local/lib/android/sdk
       - name: Restore Android SDK components
         id: sdk-cache
         uses: actions/cache/restore@v4
