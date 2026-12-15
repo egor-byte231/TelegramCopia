@@ -189,31 +189,85 @@ jobs:
                   return Long.toString(d.id);
               }
           
+              private android.app.Dialog copiaWindow;
+              private android.app.AlertDialog copiaManagement;
+
+              private void copiaCloseWindows() {
+                  if (copiaManagement != null) copiaManagement.dismiss();
+                  if (copiaWindow != null) copiaWindow.dismiss();
+                  copiaManagement = null;
+                  copiaWindow = null;
+              }
+
               private void copiaShowHidden() {
                   if (getParentActivity() == null) return;
+                  copiaCloseWindows();
                   java.util.Set<String> hidden = copiaHiddenIds(currentAccount);
                   ArrayList<TLRPC.Dialog> dialogs = copiaCandidates();
                   dialogs.removeIf(d -> !hidden.contains(Long.toString(d.id)));
-                  String[] labels = new String[dialogs.size()];
-                  for (int i = 0; i < labels.length; i++) labels[i] = copiaLabel(dialogs.get(i));
-                  android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(getParentActivity())
-                          .setTitle("Приховані чати")
-                          .setNegativeButton("Закрити", null)
-                          .setNeutralButton("Керування", (dialog, which) -> copiaManageHidden());
-                  if (labels.length == 0) {
-                      b.setMessage("Немає прихованих чатів");
-                  } else {
-                      b.setItems(labels, (dialog, which) -> {
-                          long id = dialogs.get(which).id;
-                          android.os.Bundle args = new android.os.Bundle();
-                          if (id > 0) args.putLong("user_id", id);
-                          else args.putLong("chat_id", -id);
-                          presentFragment(new ChatActivity(args));
-                      });
-                  }
-                  b.show();
+                  android.app.Dialog window = new android.app.Dialog(getParentActivity(), android.R.style.Theme_Material_Light_NoActionBar) {
+                      @Override public void onWindowFocusChanged(boolean focused) {
+                          super.onWindowFocusChanged(focused);
+                          if (!focused && copiaManagement == null && !getParentActivity().hasWindowFocus()) {
+                              // Activity lifecycle also closes the private screen when backgrounded.
+                          }
+                      }
+                  };
+                  copiaWindow = window;
+                  android.content.Context ctx = getParentActivity();
+                  android.widget.LinearLayout layout = new android.widget.LinearLayout(ctx);
+                  layout.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  layout.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
+                  android.widget.LinearLayout bar = new android.widget.LinearLayout(ctx);
+                  bar.setGravity(android.view.Gravity.CENTER_VERTICAL);
+                  bar.setBackgroundColor(Theme.getColor(Theme.key_actionBarDefault));
+                  android.widget.TextView back = new android.widget.TextView(ctx);
+                  back.setText("‹");
+                  back.setTextSize(32);
+                  back.setGravity(android.view.Gravity.CENTER);
+                  back.setTextColor(Theme.getColor(Theme.key_actionBarDefaultIcon));
+                  bar.addView(back, new android.widget.LinearLayout.LayoutParams(AndroidUtilities.dp(56), AndroidUtilities.dp(56)));
+                  back.setOnClickListener(v -> window.dismiss());
+                  android.widget.TextView title = new android.widget.TextView(ctx);
+                  title.setText("Приховані чати");
+                  title.setTextSize(20);
+                  title.setTextColor(Theme.getColor(Theme.key_actionBarDefaultTitle));
+                  bar.addView(title, new android.widget.LinearLayout.LayoutParams(0, -2, 1));
+                  android.widget.TextView manage = new android.widget.TextView(ctx);
+                  manage.setText("⋮");
+                  manage.setTextSize(28);
+                  manage.setGravity(android.view.Gravity.CENTER);
+                  manage.setTextColor(Theme.getColor(Theme.key_actionBarDefaultIcon));
+                  bar.addView(manage, new android.widget.LinearLayout.LayoutParams(AndroidUtilities.dp(56), AndroidUtilities.dp(56)));
+                  manage.setOnClickListener(v -> copiaManageHidden());
+                  layout.addView(bar);
+                  android.widget.ListView list = new android.widget.ListView(ctx);
+                  list.setDivider(null);
+                  list.setAdapter(new android.widget.BaseAdapter() {
+                      public int getCount() { return dialogs.size(); }
+                      public Object getItem(int i) { return dialogs.get(i); }
+                      public long getItemId(int i) { return dialogs.get(i).id; }
+                      public android.view.View getView(int i, android.view.View old, android.view.ViewGroup parent) {
+                          org.telegram.ui.Cells.DialogCell cell = new org.telegram.ui.Cells.DialogCell(DialogsActivity.this, ctx, false, false);
+                          cell.setDialog(dialogs.get(i), 0, 1);
+                          return cell;
+                      }
+                  });
+                  list.setOnItemClickListener((parent, view, index, id) -> {
+                      window.dismiss();
+                      android.os.Bundle args = new android.os.Bundle();
+                      if (id > 0) args.putLong("user_id", id);
+                      else args.putLong("chat_id", -id);
+                      presentFragment(new ChatActivity(args));
+                  });
+                  layout.addView(list, new android.widget.LinearLayout.LayoutParams(-1, 0, 1));
+                  window.setContentView(layout);
+                  window.getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE);
+                  window.setOnDismissListener(d -> { if (copiaWindow == window) copiaWindow = null; });
+                  window.show();
+                  window.getWindow().setLayout(-1, -1);
               }
-          
+
               private void copiaManageHidden() {
                   if (getParentActivity() == null) return;
                   final int account = currentAccount;
@@ -246,6 +300,9 @@ jobs:
               }
           
           """ + s[pos:]
+          s = s.replace("    public void onPause() {", "    public void onPause() {\\n        copiaCloseWindows();", 1)
+          s = s.replace('new android.app.AlertDialog.Builder(getParentActivity())\\n                          .setTitle("Виберіть', 'copiaManagement = new android.app.AlertDialog.Builder(getParentActivity())\\n                          .setTitle("Виберіть', 1)
+          s = s.replace('copiaPrefs(account).edit().putStringSet("ids", hidden).apply();', 'copiaPrefs(account).edit().putStringSet("ids", hidden).apply();\\n                              for (TLRPC.Dialog d : dialogs) {\\n                                  if (hidden.contains(Long.toString(d.id)) && d.folder_id != 1) getMessagesController().addDialogToFolder(d.id, 1, -1, 0);\\n                              }', 1)
           p.write_text(s)
           print("Copia hidden dialog patch applied")
           PY
