@@ -92,6 +92,35 @@ jobs:
           p.write_text(s)
           print('Custom Telegram API credentials configured')
           PY
+      - name: Inspect private chat integration APIs
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path("TMessagesProj/src/main/java/org/telegram")
+          patterns = {
+              "ui/Cells/DialogCell.java": r"public DialogCell\(|public void setDialog\(",
+              "ui/Adapters/DialogsSearchAdapter.java": r"getItem\(|getItemCount\(|getItemViewType\(|onBindViewHolder\(|searchResult|globalSearch|recentSearch|searchResultMessages",
+              "ui/LaunchActivity.java": r"void onPause\(|void onStop\(",
+              "messenger/MessagesController.java": r"addDialogToFolder\(",
+          }
+          for filename, pattern in patterns.items():
+              p = root / filename
+              lines = p.read_text().splitlines()
+              print("SOURCE", filename)
+              selected = set()
+              for i, line in enumerate(lines):
+                  if re.search(pattern, line):
+                      selected.update(range(max(0,i-2),min(len(lines),i+5)))
+              for i in sorted(selected):
+                  print(f"{i+1}: {lines[i]}")
+          for p in Path(".").glob("TMessagesProj*/**/res/values*/strings*.xml"):
+              for line in p.read_text().splitlines():
+                  if re.search(r'name="(?:AppName|app_name|AppNameBeta)"', line):
+                      if "Beta" in line or "beta" in line or p.parent.name == "values":
+                          print(p, line.strip())
+          PY
       - name: Apply gesture-only hidden dialogs patch
         working-directory: upstream
         run: |
@@ -305,6 +334,21 @@ jobs:
           s = s.replace('copiaPrefs(account).edit().putStringSet("ids", hidden).apply();', 'copiaPrefs(account).edit().putStringSet("ids", hidden).apply();\\n                              for (TLRPC.Dialog d : dialogs) {\\n                                  if (hidden.contains(Long.toString(d.id)) && d.folder_id != 1) getMessagesController().addDialogToFolder(d.id, 1, -1, 0);\\n                              }', 1)
           p.write_text(s)
           print("Copia hidden dialog patch applied")
+          PY
+      - name: Set Telegram display name
+        working-directory: upstream
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          count = 0
+          for p in Path(".").glob("TMessagesProj*/**/res/values*/*.xml"):
+              s = p.read_text()
+              updated, n = re.subn(r'(<string\s+name="(?:AppName|app_name|AppNameBeta)"[^>]*>)[^<]*(</string>)', r'\g<1>Telegram\g<2>', s)
+              if n and updated != s:
+                  p.write_text(updated)
+                  count += n
+          print("Application name resource entries updated:", count)
           PY
       - name: Restore Android SDK components
         id: sdk-cache
